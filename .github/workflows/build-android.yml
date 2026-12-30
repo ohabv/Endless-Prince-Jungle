@@ -31,28 +31,96 @@ jobs:
           version: 4.3.0
           use-dotnet: false
 
-      - name: Configure Android SDK
+      # Automatically extract the uploaded ZIP
+      - name: Extract Game Project ZIP
         run: |
-          echo "ANDROID_HOME=${ANDROID_HOME}" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=${ANDROID_HOME}" >> "$GITHUB_ENV"
+          set -e
 
-          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -n 1)
+          ZIP_FILE=$(find "$GITHUB_WORKSPACE" \
+            -maxdepth 1 -type f -iname "*.zip" | head -n 1)
 
-          if [ -z "$SDKMANAGER" ]; then
-            echo "ERROR: Android SDK Manager not found"
+          if [ -z "$ZIP_FILE" ]; then
+            echo "ERROR: No ZIP file found in repository root."
             exit 1
           fi
 
-          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses || true
+          echo "Found ZIP: $ZIP_FILE"
+
+          EXTRACT_DIR="$RUNNER_TEMP/game_project"
+          mkdir -p "$EXTRACT_DIR"
+
+          unzip -q "$ZIP_FILE" -d "$EXTRACT_DIR"
+
+          PROJECT_FILE=$(find "$EXTRACT_DIR" \
+            -type f -name "project.godot" -print -quit)
+
+          if [ -z "$PROJECT_FILE" ]; then
+            echo "ERROR: project.godot not found inside ZIP."
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$PROJECT_FILE")
+
+          echo "Game project found: $PROJECT_DIR"
+
+          rsync -a \
+            --exclude='.git/' \
+            --exclude='.github/' \
+            "$PROJECT_DIR/" "$GITHUB_WORKSPACE/"
+
+          echo "Game project extracted successfully."
+
+      # Verify required project files
+      - name: Verify Game Project
+        run: |
+          set -e
+
+          test -f project.godot || {
+            echo "ERROR: project.godot missing"
+            exit 1
+          }
+
+          test -f export_presets.cfg || {
+            echo "ERROR: export_presets.cfg missing"
+            exit 1
+          }
+
+          echo "All required project files found."
+
+      # Android SDK
+      - name: Setup Android SDK
+        run: |
+          set -e
+
+          ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" \
+            -name sdkmanager -type f | head -n 1)
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "ERROR: Android SDK Manager not found."
+            exit 1
+          fi
+
+          yes | "$SDKMANAGER" \
+            --sdk_root="$ANDROID_HOME" --licenses || true
 
           "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
             "platform-tools" \
             "platforms;android-34" \
             "build-tools;34.0.0"
 
+      # Godot Android export templates
       - name: Install Godot Export Templates
         run: |
-          mkdir -p ~/.local/share/godot/export_templates/4.3.0.stable
+          set -e
+
+          TEMPLATE_DIR="$HOME/.local/share/godot/export_templates/4.3.0.stable"
+
+          mkdir -p "$TEMPLATE_DIR"
 
           wget -q \
             https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_export_templates.tpz \
@@ -60,15 +128,17 @@ jobs:
 
           unzip -q templates.tpz -d templates
 
-          cp -r templates/templates/* \
-            ~/.local/share/godot/export_templates/4.3.0.stable/
+          cp -r templates/templates/* "$TEMPLATE_DIR/"
 
+      # Android signing
       - name: Configure Android Signing
         run: |
-          mkdir -p ~/.android
+          set -e
+
+          mkdir -p "$HOME/.android"
 
           keytool -genkeypair -v \
-            -keystore ~/.android/debug.keystore \
+            -keystore "$HOME/.android/debug.keystore" \
             -storepass android \
             -alias androiddebugkey \
             -keypass android \
@@ -77,14 +147,14 @@ jobs:
             -keysize 2048 \
             -validity 10000
 
-      - name: Configure Godot Editor Settings
+      # Configure Godot
+      - name: Configure Godot Android Settings
         run: |
-          mkdir -p ~/.config/godot
-          mkdir -p .godot/editor
+          set -e
 
-          rm -f ~/.config/godot/editor_settings-4.3.tres
+          mkdir -p "$HOME/.config/godot"
 
-          cat > ~/.config/godot/editor_settings-4.3.tres <<EOF
+          cat > "$HOME/.config/godot/editor_settings-4.tres" <<EOF
           [gd_resource type="EditorSettings" format=3]
 
           [resource]
@@ -95,28 +165,23 @@ jobs:
           export/android/debug_keystore_pass = "android"
           EOF
 
-      - name: Verify Project Files
-        run: |
-          echo "Checking project files..."
-
-          test -f project.godot || {
-            echo "ERROR: project.godot missing"
-            exit 1
-          }
-
-          test -f export_presets.cfg || {
-            echo "ERROR: export_presets.cfg missing from repository root"
-            exit 1
-          }
-
-          echo "Project files found."
-
+      # Import project
       - name: Import Godot Project
         run: |
-          godot --headless --editor --path "$GITHUB_WORKSPACE" --quit
+          set -e
 
+          mkdir -p .godot/editor
+
+          godot --headless \
+            --editor \
+            --path "$GITHUB_WORKSPACE" \
+            --quit
+
+      # Build APK
       - name: Build Android APK
         run: |
+          set -e
+
           mkdir -p build
 
           godot --headless \
@@ -124,8 +189,11 @@ jobs:
             --export-debug "Android" \
             build/EndlessPrinceJungle.apk
 
-          test -f build/EndlessPrinceJungle.apk
+          test -s build/EndlessPrinceJungle.apk
 
+          echo "APK successfully created!"
+
+      # Upload APK
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
